@@ -1,0 +1,8 @@
+node_modules/
+.DS_Store
+.wrangler/
+# Nada de material privado en este repo (es público)
+*.pem
+*.key
+*.crt
+*.env

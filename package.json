@@ -1,0 +1,11 @@
+{
+  "name": "vex-identity-site",
+  "private": true,
+  "type": "module",
+  "description": "Sitio estático del emisor OIDC de vex (documento de descubrimiento y JWKS)",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "test": "node --test",
+    "validar": "node scripts/validar-sitio.mjs sites/dev dev && node scripts/validar-sitio.mjs sites/prod prod"
+  }
+}

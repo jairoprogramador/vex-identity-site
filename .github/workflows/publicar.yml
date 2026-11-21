@@ -1,0 +1,148 @@
+name: Publicar emisor
+
+# Sin filtro de rutas: "validar (dev)" y "validar (prod)" son checks obligatorios de
+# main y un PR que no los ejecutara quedaría bloqueado para siempre.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publicar-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # Ejecuta código del PR (pruebas y scripts): sin id-token ni secretos.
+  validar:
+    # Nombre explícito: es el contexto de los checks obligatorios ("validar (dev)", "validar (prod)").
+    name: validar (${{ matrix.amb }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        amb: [dev, prod]
+    env:
+      AMB: ${{ matrix.amb }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+      - name: Pruebas de los scripts
+        run: node --test
+      - name: Forma del sitio
+        run: node scripts/validar-sitio.mjs "sites/$AMB" "$AMB"
+
+  # Compara el JWKS con Key Vault. Es el único job con id-token (login federado de solo
+  # lectura), así que NO ejecuta código del PR: los scripts salen de la rama base y del
+  # PR solo se lee `sites/` como datos.
+  llaves:
+    name: llaves (${{ matrix.amb }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # solo para el login federado de lectura contra Key Vault
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { amb: dev, sufijo: DEV, vault: kv-vex-identity-dev }
+          - { amb: prod, sufijo: PROD, vault: kv-vex-identity-prod }
+    # Variables del repo por ambiente (dev y prod viven en tenants distintos):
+    # AZURE_CLIENT_ID_LECTOR_<AMB>, AZURE_TENANT_ID_<AMB>, AZURE_SUBSCRIPTION_ID_<AMB>
+    # y, solo si el vault lleva sufijo, KEY_VAULT_<AMB>.
+    env:
+      JWKS: candidato/sites/${{ matrix.amb }}/jwks.json
+      VAULT: ${{ vars[format('KEY_VAULT_{0}', matrix.sufijo)] || matrix.vault }}
+      CLIENT_ID_LECTOR: ${{ vars[format('AZURE_CLIENT_ID_LECTOR_{0}', matrix.sufijo)] }}
+    steps:
+      - name: Scripts de confianza (rama base en un PR; el propio commit en main)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          persist-credentials: false
+      - name: Sitio candidato (solo datos)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: candidato
+          sparse-checkout: sites
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+      # Un ambiente sin identidad de lectura (05.02 pendiente) no puede publicar llaves:
+      # así el chequeo contra Key Vault nunca se omite en silencio.
+      - name: Sin lector de Key Vault el JWKS debe estar vacío
+        if: ${{ env.CLIENT_ID_LECTOR == '' }}
+        run: jq -e '.keys == []' "$JWKS"
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        if: ${{ env.CLIENT_ID_LECTOR != '' }}
+        with:
+          client-id: ${{ env.CLIENT_ID_LECTOR }}
+          tenant-id: ${{ vars[format('AZURE_TENANT_ID_{0}', matrix.sufijo)] }}
+          subscription-id: ${{ vars[format('AZURE_SUBSCRIPTION_ID_{0}', matrix.sufijo)] }}
+      - name: JWKS contra Key Vault
+        if: ${{ env.CLIENT_ID_LECTOR != '' }}
+        run: node scripts/validar-jwks-keyvault.mjs --vault "$VAULT" --key vex-oidc-signing --jwks "$JWKS"
+
+  # Cada environment tiene SU cuenta de Cloudflare y su token, con nombres distintos
+  # (…_DEV / …_PROD): en el environment equivocado la expresión queda vacía y el
+  # paso "El destino corresponde a…" falla antes de que wrangler se ejecute.
+  desplegar-dev:
+    needs: [validar, llaves]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: dev
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+      - name: El destino corresponde a dev
+        id: destino
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN_DEV }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID_DEV }}
+        run: node scripts/comprobar-destino.mjs dev
+      - uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
+        with:
+          wranglerVersion: '4.157.0' # fija: sin ella la action instala la última publicada
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN_DEV }}
+          accountId: ${{ vars.CLOUDFLARE_ACCOUNT_ID_DEV }}
+          command: pages deploy sites/dev --project-name=${{ steps.destino.outputs.proyecto }} --branch=main
+
+  desplegar-prod:
+    needs: desplegar-dev
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production # con revisor requerido y solo desde main
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+      - name: El destino corresponde a prod
+        id: destino
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN_PROD }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID_PROD }}
+        run: node scripts/comprobar-destino.mjs prod
+      - uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
+        with:
+          wranglerVersion: '4.157.0' # fija: sin ella la action instala la última publicada
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN_PROD }}
+          accountId: ${{ vars.CLOUDFLARE_ACCOUNT_ID_PROD }}
+          command: pages deploy sites/prod --project-name=${{ steps.destino.outputs.proyecto }} --branch=main

@@ -1,0 +1,22 @@
+name: Recordatorio de rotación
+
+on:
+  schedule:
+    - cron: '0 14 1 * *'
+  workflow_dispatch: {}
+
+permissions:
+  issues: write
+
+jobs:
+  recordar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Abrir el issue del mes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue create -R "$GITHUB_REPOSITORY" \
+            -t "Rotar certificados (signer y audit, dev y prod) - $(date +%Y-%m)" \
+            -b "Seguir runbooks/rotacion-certificado.md. Cerrar con la fecha y la edad del certificado anterior."
